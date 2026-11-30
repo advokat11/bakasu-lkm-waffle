@@ -117,8 +117,13 @@ jobs:
           short=$(grep -oE -- '-(@|g)[0-9a-f]{7,40}' kver.txt | head -1 | cut -c3-)
           [ -n "$short" ] || { echo "::error::no commit hash (-@<hash> / -g<hash>) in the kernel version"; exit 1; }
           kernel=$(gh api "repos/$KERNEL_REPO/commits/$short" --jq .sha)
-          tag="waffle-k${kernel:0:12}-bakasu-${KSU:0:8}"
-          if [ "$FORCE" != true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # all tags point at the same commit, so the releases page orders them by tag name (descending);
+          # the UTC build time after "waffle-r" makes that order chronological ("r" > "k" also puts
+          # these above the old waffle-k<kernel>-bakasu-<ksu> tags). The pair is matched by suffix.
+          key="k${kernel:0:12}-bakasu-${KSU:0:8}"
+          tag="waffle-r$(date -u +%Y%m%d%H%M)-$key"
+          if [ "$FORCE" != true ] && gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' \
+               | grep -qE -- "-${key}\$"; then
             build=false
           else
             build=true
