@@ -39,6 +39,8 @@ jobs:
     outputs:
       build: ${{ steps.decide.outputs.build }}
       kernel_ref: ${{ steps.decide.outputs.kernel_ref }}
+      kernel_scmversion: ${{ steps.decide.outputs.kernel_scmversion }}
+      btf_abi: ${{ steps.decide.outputs.btf_abi }}
       ksu_ref: ${{ steps.latest.outputs.ksu }}
       tag: ${{ steps.decide.outputs.tag }}
       notes: ${{ steps.decide.outputs.notes }}
@@ -64,12 +66,14 @@ jobs:
           echo "rom=$rom ($(date -ud @$best)) url=$url ksu=$ksu"
           { echo "ksu=$ksu"; echo "rom=$rom"; echo "url=$url"; } >> "$GITHUB_OUTPUT"
 
-      # the OTA is ~4 GB; remember each ROM's kernel version so it is downloaded once
+      # the OTA is ~4 GB; remember each ROM's kernel version and BTF ABI fingerprint so it is downloaded once
       - uses: actions/cache@v4
         id: kver
         with:
-          path: kver.txt
-          key: kver-${{ steps.latest.outputs.rom }}
+          path: |
+            kver.txt
+            btf-abi.txt
+          key: kver-v2-${{ steps.latest.outputs.rom }}
 
       - name: Kernel version from the ROM's boot.img
         if: steps.kver.outputs.cache-hit != 'true'
@@ -99,6 +103,59 @@ jobs:
           esac
           strings Image | grep -m1 '^Linux version' > kver.txt
           cat kver.txt
+          # Extract BTF struct ABI fingerprint from the shipped Image so fallback builds verify layout match
+          python3 - Image > btf-abi.txt <<'EOF'
+          import hashlib, struct, sys
+          d = open(sys.argv[1], 'rb').read()
+          pos, btf = 0, None
+          while True:
+              idx = d.find(b'\x9f\xeb\x01\x00\x18\x00\x00\x00', pos)
+              if idx == -1:
+                  break
+              _, _, _, hl, to, tl, so, sl = struct.unpack_from('<HBBIIIII', d, idx)
+              end = idx + hl + so + sl
+              if tl > 0 and sl > 0 and end <= len(d):
+                  btf = d[idx:end]
+                  break
+              pos = idx + 8
+          if btf is None:
+              sys.exit(0)
+          _, _, _, hl, to, tl, so, sl = struct.unpack_from('<HBBIIIII', btf, 0)
+          def gs(o):
+              b = hl + so + o
+              return btf[b:btf.index(b'\x00', b)].decode('latin1')
+          targets = {'cred', 'file', 'inode', 'mm_struct', 'module', 'policydb', 'selinux_state', 'task_struct'}
+          found = {}
+          p, end = hl + to, hl + to + tl
+          while p < end:
+              no, info, st = struct.unpack_from('<III', btf, p); p += 12
+              k, vl, kf = (info >> 24) & 0x1f, info & 0xffff, (info >> 31) & 1
+              nm = gs(no) if no else ''
+              if k in (1, 14, 17): p += 4
+              elif k == 3: p += 12
+              elif k in (4, 5):
+                  ms = []
+                  for _ in range(vl):
+                      mno, _, mo = struct.unpack_from('<III', btf, p); p += 12
+                      mn = gs(mno) if mno else ''
+                      if mn:
+                          ms.append(f'{mn}@{(mo & 0xffffff) if kf else mo}')
+                  if k == 4 and nm in targets and st > 0:
+                      found[nm] = f'{nm}={st}:{hashlib.sha256(",".join(ms).encode()).hexdigest()[:12]}'
+              elif k in (6, 13): p += 8 * vl
+              elif k in (15, 19): p += 12 * vl
+          print(' '.join(found[k] for k in sorted(found)))
+          EOF
+          cat btf-abi.txt
+
+      - name: Save kver cache (the post-step never runs when Decide fails)
+        if: steps.kver.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            kver.txt
+            btf-abi.txt
+          key: kver-v2-${{ steps.latest.outputs.rom }}
 
       - name: Decide
         id: decide
@@ -114,26 +171,68 @@ jobs:
             exit 1
           fi
           # release "uname -r" carries the commit as 6.1.x-@<hash>; stock kbuild uses -g<hash>
-          short=$(grep -oE -- '-(@|g)[0-9a-f]{7,40}' kver.txt | head -1 | cut -c3-)
-          [ -n "$short" ] || { echo "::error::no commit hash (-@<hash> / -g<hash>) in the kernel version"; exit 1; }
-          kernel=$(gh api "repos/$KERNEL_REPO/commits/$short" --jq .sha)
+          kver_xyz=$(grep -oE '^Linux version [0-9]+\.[0-9]+\.[0-9]+' kver.txt | awk '{print $3}')
+          localver=$(grep -oE -- '-(@|g)[0-9a-f]{7,40}' kver.txt | head -1)
+          short=${localver:2}
+          [ -n "$kver_xyz" ] && [ -n "$short" ] || { echo "::error::no version / commit hash (-@<hash> / -g<hash>) in the kernel version"; exit 1; }
+          # Prefer the exact commit from uname -r; if the ROM was built from an unpushed local commit
+          # (e.g. a local KSU commit on top of the pushed kernel), fall back to the newest commit on
+          # the default branch matching x.y.z and stamp .scmversion to match the ROM.
+          scmversion=""
+          if kernel=$(gh api "repos/$KERNEL_REPO/commits/$short" --jq .sha 2>/dev/null) \
+               && [[ "$kernel" =~ ^[0-9a-f]{40}$ ]]; then
+            key="k${kernel:0:12}-bakasu-${KSU:0:8}"
+            kernel_note="Kernel: https://github.com/$KERNEL_REPO/commit/$kernel"
+          else
+            kernel=""
+            echo "::warning::commit $short not found in $KERNEL_REPO; searching default branch for $kver_xyz"
+            mk_ver() {
+              local raw
+              raw=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$KERNEL_REPO/contents/Makefile?ref=$1" 2>/dev/null) || return 0
+              awk -F= '/^(VERSION|PATCHLEVEL|SUBLEVEL)[[:space:]]*=/{gsub(/[[:space:]]/,"",$1); gsub(/[[:space:]]/,"",$2); v[$1]=$2} END{if(v["VERSION"]!="") print v["VERSION"]"."v["PATCHLEVEL"]"."v["SUBLEVEL"]}' <<<"$raw"
+            }
+            branch=$(gh api "repos/$KERNEL_REPO" --jq .default_branch)
+            tip=$(gh api "repos/$KERNEL_REPO/commits/$branch" --jq .sha)
+            tip_ver=$(mk_ver "$tip")
+            if [ "$tip_ver" = "$kver_xyz" ]; then
+              kernel=$tip
+            else
+              while read -r sha parent; do
+                for cand in "$parent" "$sha"; do
+                  [ -n "$cand" ] || continue
+                  if [ "$(mk_ver "$cand")" = "$kver_xyz" ]; then
+                    kernel=$cand
+                    break 2
+                  fi
+                done
+              done < <(gh api "repos/$KERNEL_REPO/commits?sha=$branch&path=Makefile&per_page=10" --jq '.[] | "\(.sha) \(.parents[0].sha // "")"')
+            fi
+            [ -n "$kernel" ] || { echo "::error::commit $short not found in $KERNEL_REPO and no commit on $branch matches $kver_xyz (tip is $tip_ver)"; exit 1; }
+            scmversion="$localver"
+            # Include both fallback source commit and unpushed ROM hash so:
+            # - cron ticks don't rebuild while $short stays unpushed
+            # - if $short is later pushed, exact key k<short>... won't match and triggers a real rebuild
+            key="k${kernel:0:12}-u${short}-bakasu-${KSU:0:8}"
+            kernel_note="Kernel: https://github.com/$KERNEL_REPO/commit/$kernel (fallback for unpushed $short, $kver_xyz)"
+          fi
+          btf_abi=$(tr -s '[:space:]' ' ' < btf-abi.txt | sed 's/^ //; s/ $//')
           # all tags point at the same commit, so the releases page orders them by tag name (descending);
           # the UTC build time after "waffle-r" makes that order chronological ("r" > "k" also puts
           # these above the old waffle-k<kernel>-bakasu-<ksu> tags). The pair is matched by suffix.
-          key="k${kernel:0:12}-bakasu-${KSU:0:8}"
           tag="waffle-r$(date -u +%Y%m%d%H%M)-$key"
-          if [ "$FORCE" != true ] && gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' \
-               | grep -qE -- "-${key}\$"; then
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if [ "$FORCE" != true ] && grep -qE -- "-${key}\$" <<<"$releases"; then
             build=false
           else
             build=true
           fi
-          echo "kernel=$kernel tag=$tag build=$build"
+          echo "kernel=$kernel scmversion=$scmversion tag=$tag build=$build"
           {
-            echo "build=$build"; echo "kernel_ref=$kernel"; echo "tag=$tag"
+            echo "build=$build"; echo "kernel_ref=$kernel"; echo "kernel_scmversion=$scmversion"
+            echo "btf_abi=$btf_abi"; echo "tag=$tag"
             echo "notes<<EOF_NOTES"
             echo "ROM: $ROM"
-            echo "Kernel: https://github.com/$KERNEL_REPO/commit/$kernel"
+            echo "$kernel_note"
             echo "BakaSU: https://github.com/$KSU_REPO/commit/$KSU"
             echo "$(cat kver.txt)"
             echo "EOF_NOTES"
@@ -148,6 +247,8 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       kernel_ref: ${{ needs.detect.outputs.kernel_ref }}
+      kernel_scmversion: ${{ needs.detect.outputs.kernel_scmversion }}
+      expected_btf_abi: ${{ needs.detect.outputs.btf_abi }}
       ksu_repo: Baka-SU/BakaSU
       ksu_ref: ${{ needs.detect.outputs.ksu_ref }}
       release_tag: ${{ needs.detect.outputs.tag }}
