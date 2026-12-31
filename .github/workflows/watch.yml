@@ -1,10 +1,10 @@
-name: Watch YAAP waffle releases and BakaSU commits
+name: Watch YAAP waffle, BakaSU, and SUSFS updates
 
-# Polls (neither upstream can notify this repo):
-# - yaap/ota-info: the newest waffle OTA; its boot.img gives the kernel commit (the -@<hash> in "Linux version")
+# Polls (none of the upstreams can notify this repo):
+# - yaap/ota-info: newest waffle OTA; its boot.img gives kernel commit, BTF ABI, and boot header os_version
 # - Baka-SU/BakaSU main
-# and builds via build.yml whenever the pair (kernel commit, BakaSU commit) has no release yet.
-# A new ROM with an unchanged kernel does not rebuild: the module would be byte-identical.
+# - simonpunk/susfs4ksu gki-android14-6.1
+# and builds via build.yml whenever the triple (kernel, BakaSU, SUSFS) has no release yet.
 
 on:
   schedule:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: rebuild even if a release for this kernel + BakaSU commit exists
+        description: rebuild even if a release for this kernel + BakaSU + SUSFS commit exists
         type: boolean
         default: false
 
@@ -27,6 +27,8 @@ permissions:
 env:
   KSU_REPO: Baka-SU/BakaSU
   KSU_BRANCH: main
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: gki-android14-6.1
   KERNEL_REPO: yaap/kernel_oneplus_sm8650
   # clang build id the ROM's kernel must report; bump together with clang_commit / r596125 in build.yml
   CLANG_BUILD: '15071444'
@@ -39,18 +41,24 @@ jobs:
     outputs:
       build: ${{ steps.decide.outputs.build }}
       kernel_ref: ${{ steps.decide.outputs.kernel_ref }}
+      kernel_branch: ${{ steps.decide.outputs.kernel_branch }}
       kernel_scmversion: ${{ steps.decide.outputs.kernel_scmversion }}
       btf_abi: ${{ steps.decide.outputs.btf_abi }}
+      boot_os_version: ${{ steps.decide.outputs.boot_os_version }}
+      kernel_timestamp: ${{ steps.decide.outputs.kernel_timestamp }}
       ksu_ref: ${{ steps.latest.outputs.ksu }}
+      susfs_ref: ${{ steps.latest.outputs.susfs }}
       tag: ${{ steps.decide.outputs.tag }}
       notes: ${{ steps.decide.outputs.notes }}
     steps:
-      - name: Latest ROM and BakaSU commit
+      - name: Latest ROM, BakaSU, and SUSFS commits
         id: latest
         run: |
           set -euo pipefail
           ksu=$(git ls-remote "https://github.com/$KSU_REPO" "refs/heads/$KSU_BRANCH" | cut -f1)
           [ -n "$ksu" ] || { echo "::error::cannot resolve $KSU_REPO $KSU_BRANCH"; exit 1; }
+          susfs=$(git ls-remote "$SUSFS_REPO" "refs/heads/$SUSFS_BRANCH" | cut -f1)
+          [ -n "$susfs" ] || { echo "::error::cannot resolve $SUSFS_REPO $SUSFS_BRANCH"; exit 1; }
           # signed builds live on full-signed, full-signed-1, ...; take the newest waffle.json among them
           best=0
           for b in $(gh api 'repos/yaap/ota-info/branches?per_page=100' --jq '.[].name | select(startswith("full-signed"))'); do
@@ -63,19 +71,25 @@ jobs:
             fi
           done
           [ "$best" -gt 0 ] || { echo "::error::no waffle/waffle.json in yaap/ota-info"; exit 1; }
-          echo "rom=$rom ($(date -ud @$best)) url=$url ksu=$ksu"
-          { echo "ksu=$ksu"; echo "rom=$rom"; echo "url=$url"; } >> "$GITHUB_OUTPUT"
+          echo "rom=$rom ($(date -ud @$best)) url=$url ksu=$ksu susfs=$susfs"
+          {
+            echo "ksu=$ksu"
+            echo "susfs=$susfs"
+            echo "rom=$rom"
+            echo "url=$url"
+          } >> "$GITHUB_OUTPUT"
 
-      # the OTA is ~4 GB; remember each ROM's kernel version and BTF ABI fingerprint so it is downloaded once
+      # the OTA is ~4 GB; remember each ROM's kernel version, BTF ABI fingerprint, and boot os_version once
       - uses: actions/cache@v4
         id: kver
         with:
           path: |
             kver.txt
             btf-abi.txt
-          key: kver-v2-${{ steps.latest.outputs.rom }}
+            boot-os-version.txt
+          key: kver-v3-${{ steps.latest.outputs.rom }}
 
-      - name: Kernel version from the ROM's boot.img
+      - name: Extract kernel version, BTF ABI, and boot header metadata from ROM boot.img
         if: steps.kver.outputs.cache-hit != 'true'
         env:
           URL: ${{ steps.latest.outputs.url }}
@@ -86,15 +100,16 @@ jobs:
           curl -fsSL "https://github.com/ssut/payload-dumper-go/releases/download/$v/payload-dumper-go_${v}_linux_amd64.tar.gz" | tar xz payload-dumper-go
           ./payload-dumper-go -p boot -o out ota.zip
           rm ota.zip
-          # kernel blob from the boot image (header v3/v4: 4096-byte pages; older: page size in the header)
+          # kernel blob + os_version from boot image (header v3/v4: 4096-byte pages; older: page size in header)
           python3 - out/boot.img <<'EOF'
           import struct, sys
           d = open(sys.argv[1], 'rb').read()
           assert d[:8] == b'ANDROID!', 'not an Android boot image'
-          size, = struct.unpack_from('<I', d, 8)
+          size, _, os_ver = struct.unpack_from('<III', d, 8)
           hv, = struct.unpack_from('<I', d, 40)
           page = 4096 if hv >= 3 else struct.unpack_from('<I', d, 36)[0]
           open('kernel', 'wb').write(d[page:page + size])
+          open('boot-os-version.txt', 'w').write(f'0x{os_ver:08x}\n')
           EOF
           case $(head -c4 kernel | od -An -tx1 | tr -d ' ') in
             02214c18) lz4 -dc kernel > Image ;;
@@ -103,7 +118,8 @@ jobs:
           esac
           strings Image | grep -m1 '^Linux version' > kver.txt
           cat kver.txt
-          # Extract BTF struct ABI fingerprint from the shipped Image so fallback builds verify layout match
+          cat boot-os-version.txt
+          # Extract BTF struct ABI fingerprint from the shipped Image so builds verify layout compatibility
           python3 - Image > btf-abi.txt <<'EOF'
           import hashlib, struct, sys
           d = open(sys.argv[1], 'rb').read()
@@ -124,7 +140,10 @@ jobs:
           def gs(o):
               b = hl + so + o
               return btf[b:btf.index(b'\x00', b)].decode('latin1')
-          targets = {'cred', 'file', 'inode', 'mm_struct', 'module', 'policydb', 'selinux_state', 'task_struct'}
+          targets = {
+              'cred', 'dentry', 'file', 'inode', 'mm_struct', 'module',
+              'mount', 'policydb', 'selinux_state', 'super_block', 'task_struct', 'vfsmount',
+          }
           found = {}
           p, end = hl + to, hl + to + tl
           while p < end:
@@ -155,7 +174,8 @@ jobs:
           path: |
             kver.txt
             btf-abi.txt
-          key: kver-v2-${{ steps.latest.outputs.rom }}
+            boot-os-version.txt
+          key: kver-v3-${{ steps.latest.outputs.rom }}
 
       - name: Decide
         id: decide
@@ -163,6 +183,7 @@ jobs:
           FORCE: ${{ inputs.force }}
           ROM: ${{ steps.latest.outputs.rom }}
           KSU: ${{ steps.latest.outputs.ksu }}
+          SUSFS: ${{ steps.latest.outputs.susfs }}
         run: |
           set -euo pipefail
           cat kver.txt
@@ -175,23 +196,23 @@ jobs:
           localver=$(grep -oE -- '-(@|g)[0-9a-f]{7,40}' kver.txt | head -1)
           short=${localver:2}
           [ -n "$kver_xyz" ] && [ -n "$short" ] || { echo "::error::no version / commit hash (-@<hash> / -g<hash>) in the kernel version"; exit 1; }
-          # Prefer the exact commit from uname -r; if the ROM was built from an unpushed local commit
-          # (e.g. a local KSU commit on top of the pushed kernel), fall back to the newest commit on
-          # the default branch matching x.y.z and stamp .scmversion to match the ROM.
-          scmversion=""
+          branch=$(gh api "repos/$KERNEL_REPO" --jq .default_branch)
+
+          # Always stamp .scmversion to match ROM vermagic so shipped vendor_dlkm/vendor_boot/system_dlkm
+          # modules load cleanly (SUSFS set_uname spoofs uname at runtime).
+          scmversion="$localver"
           if kernel=$(gh api "repos/$KERNEL_REPO/commits/$short" --jq .sha 2>/dev/null) \
                && [[ "$kernel" =~ ^[0-9a-f]{40}$ ]]; then
-            key="k${kernel:0:12}-bakasu-${KSU:0:8}"
+            key="k${kernel:0:12}-bakasu-${KSU:0:8}-susfs-${SUSFS:0:8}"
             kernel_note="Kernel: https://github.com/$KERNEL_REPO/commit/$kernel"
           else
             kernel=""
-            echo "::warning::commit $short not found in $KERNEL_REPO; searching default branch for $kver_xyz"
+            echo "::warning::commit $short not found in $KERNEL_REPO; searching $branch for $kver_xyz"
             mk_ver() {
               local raw
               raw=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$KERNEL_REPO/contents/Makefile?ref=$1" 2>/dev/null) || return 0
               awk -F= '/^(VERSION|PATCHLEVEL|SUBLEVEL)[[:space:]]*=/{gsub(/[[:space:]]/,"",$1); gsub(/[[:space:]]/,"",$2); v[$1]=$2} END{if(v["VERSION"]!="") print v["VERSION"]"."v["PATCHLEVEL"]"."v["SUBLEVEL"]}' <<<"$raw"
             }
-            branch=$(gh api "repos/$KERNEL_REPO" --jq .default_branch)
             tip=$(gh api "repos/$KERNEL_REPO/commits/$branch" --jq .sha)
             tip_ver=$(mk_ver "$tip")
             if [ "$tip_ver" = "$kver_xyz" ]; then
@@ -208,17 +229,17 @@ jobs:
               done < <(gh api "repos/$KERNEL_REPO/commits?sha=$branch&path=Makefile&per_page=10" --jq '.[] | "\(.sha) \(.parents[0].sha // "")"')
             fi
             [ -n "$kernel" ] || { echo "::error::commit $short not found in $KERNEL_REPO and no commit on $branch matches $kver_xyz (tip is $tip_ver)"; exit 1; }
-            scmversion="$localver"
             # Include both fallback source commit and unpushed ROM hash so:
             # - cron ticks don't rebuild while $short stays unpushed
             # - if $short is later pushed, exact key k<short>... won't match and triggers a real rebuild
-            key="k${kernel:0:12}-u${short}-bakasu-${KSU:0:8}"
+            key="k${kernel:0:12}-u${short}-bakasu-${KSU:0:8}-susfs-${SUSFS:0:8}"
             kernel_note="Kernel: https://github.com/$KERNEL_REPO/commit/$kernel (fallback for unpushed $short, $kver_xyz)"
           fi
+
           btf_abi=$(tr -s '[:space:]' ' ' < btf-abi.txt | sed 's/^ //; s/ $//')
-          # all tags point at the same commit, so the releases page orders them by tag name (descending);
-          # the UTC build time after "waffle-r" makes that order chronological ("r" > "k" also puts
-          # these above the old waffle-k<kernel>-bakasu-<ksu> tags). The pair is matched by suffix.
+          boot_os_ver=$(tr -d '[:space:]' < boot-os-version.txt)
+          kts=$(sed -n 's/.*SMP PREEMPT[[:space:]]*//p' kver.txt | sed 's/[[:space:]]*$//')
+
           tag="waffle-r$(date -u +%Y%m%d%H%M)-$key"
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           if [ "$FORCE" != true ] && grep -qE -- "-${key}\$" <<<"$releases"; then
@@ -226,15 +247,22 @@ jobs:
           else
             build=true
           fi
-          echo "kernel=$kernel scmversion=$scmversion tag=$tag build=$build"
+          echo "kernel=$kernel branch=$branch scmversion=$scmversion os_ver=$boot_os_ver tag=$tag build=$build"
           {
-            echo "build=$build"; echo "kernel_ref=$kernel"; echo "kernel_scmversion=$scmversion"
-            echo "btf_abi=$btf_abi"; echo "tag=$tag"
+            echo "build=$build"
+            echo "kernel_ref=$kernel"
+            echo "kernel_branch=$branch"
+            echo "kernel_scmversion=$scmversion"
+            echo "btf_abi=$btf_abi"
+            echo "boot_os_version=$boot_os_ver"
+            echo "kernel_timestamp=$kts"
+            echo "tag=$tag"
             echo "notes<<EOF_NOTES"
             echo "ROM: $ROM"
             echo "$kernel_note"
             echo "BakaSU: https://github.com/$KSU_REPO/commit/$KSU"
-            echo "$(cat kver.txt)"
+            echo "SUSFS: ${SUSFS_REPO%.git}/-/commit/$SUSFS ($SUSFS_BRANCH)"
+            echo "ROM kernel: $(cat kver.txt)"
             echo "EOF_NOTES"
           } >> "$GITHUB_OUTPUT"
           echo "**$tag** build=$build (ROM $ROM)" >> "$GITHUB_STEP_SUMMARY"
@@ -247,9 +275,15 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       kernel_ref: ${{ needs.detect.outputs.kernel_ref }}
+      kernel_branch: ${{ needs.detect.outputs.kernel_branch }}
       kernel_scmversion: ${{ needs.detect.outputs.kernel_scmversion }}
       expected_btf_abi: ${{ needs.detect.outputs.btf_abi }}
+      boot_os_version: ${{ needs.detect.outputs.boot_os_version }}
+      kernel_timestamp: ${{ needs.detect.outputs.kernel_timestamp }}
       ksu_repo: Baka-SU/BakaSU
       ksu_ref: ${{ needs.detect.outputs.ksu_ref }}
+      susfs_repo: https://gitlab.com/simonpunk/susfs4ksu.git
+      susfs_branch: gki-android14-6.1
+      susfs_ref: ${{ needs.detect.outputs.susfs_ref }}
       release_tag: ${{ needs.detect.outputs.tag }}
       release_notes: ${{ needs.detect.outputs.notes }}

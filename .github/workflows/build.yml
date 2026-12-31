@@ -1,82 +1,126 @@
-name: Build KernelSU LKM for YAAP waffle
+name: Build BakaSU + SUSFS Kernel for YAAP waffle
 
-# Reproduces the ROM's kernel build so the module matches the running kernel:
-# - config from the device tree fragments (the IKCONFIG embedded in boot.img is stale and bootloops modules)
-# - the exact clang build the ROM used (see /proc/version: "Android (15071444, ...")
-# - full vmlinux with ThinLTO, KernelSU built in-tree as drivers/kernelsu (intree=Y), like the ROM dev's LKM
+# Builds a bootable YAAP waffle Image with built-in BakaSU (CONFIG_KSU=y) and SUSFS (CONFIG_KSU_SUSFS=y)
+# that stays 100% ABI-compatible with all shipped ROM modules (vendor_boot, vendor_dlkm, system_dlkm):
+# - clones all 3 YAAP kernel repos (sm8650, sm8650-modules, sm8650-devicetrees) so Oplus symlinks resolve natively
+# - config from device tree fragments (gki_defconfig + pineapple_GKI + oplus/pineapple_GKI + oplus/waffle)
+# - exact Android clang r596125 used by YAAP 17
+# - stamps .scmversion to match ROM vermagic (use SUSFS set_uname at runtime to spoof uname)
+# - verifies BTF struct ABI against the shipped ROM kernel before publishing
+# - packages Boot Header v4 boot.img and 64-bit arm64-tools AnyKernel3 ZIP
 
 on:
   workflow_dispatch:
     inputs:
       kernel_ref:
-        description: yaap/kernel_oneplus_sm8650 commit (hash from uname -r)
+        description: yaap/kernel_oneplus_sm8650 commit or branch
         type: string
-        default: 6b7cc6b40d92bac4cd2e399be260497e02fff26b
+        default: seventeen
+      kernel_branch:
+        description: branch for sm8650-modules and sm8650-devicetrees
+        type: string
+        default: seventeen
       kernel_scmversion:
-        description: override .scmversion (e.g. -@9931f365) when ROM kernel commit is unpushed
+        description: override .scmversion (e.g. -@9931f365) to match shipped ROM modules vermagic
         type: string
         default: ''
       expected_btf_abi:
         description: space-separated struct=size:hash list from ROM Image BTF to verify ABI match
         type: string
         default: ''
+      boot_os_version:
+        description: Android boot header os_version uint32 (hex, e.g. 0x220001ab from ROM boot.img)
+        type: string
+        default: '0x220001ab'
+      kernel_timestamp:
+        description: KBUILD_BUILD_TIMESTAMP override (optional, e.g. from ROM /proc/version)
+        type: string
+        default: ''
       ksu_repo:
-        description: KernelSU fork (KernelSU-Next/KernelSU-Next reproduces the ROM dev's module)
+        description: KernelSU fork repository (owner/name)
         type: string
         default: Baka-SU/BakaSU
       ksu_ref:
-        description: branch/tag/sha in ksu_repo; version code = 30700 + git rev-list --count, must match the manager
+        description: branch/tag/sha in ksu_repo
         type: string
         default: main
-      ksu_config:
-        description: extra Kconfig lines for the fork (empty for KernelSU-Next)
+      susfs_repo:
+        description: SUSFS4KSU git URL
         type: string
-        default: CONFIG_KSU_MULTI_MANAGER_SUPPORT=y CONFIG_KSU_TRACEPOINT_HOOK=y
+        default: https://gitlab.com/simonpunk/susfs4ksu.git
+      susfs_branch:
+        description: SUSFS4KSU branch (e.g. gki-android14-6.1)
+        type: string
+        default: gki-android14-6.1
+      susfs_ref:
+        description: optional exact SUSFS4KSU commit SHA (defaults to tip of susfs_branch)
+        type: string
+        default: ''
       clang_commit:
         description: platform/prebuilts/clang/host/linux-x86 commit holding the ROM's clang-r596125 build
         type: string
         default: 9b144befdfd93b90e02c663504fb9f4b95f9faf8
       release_tag:
-        description: if set, publish kernelsu.ko as a GitHub release with this tag
+        description: if set, publish boot.img and AnyKernel3 zip as a GitHub release with this tag
         type: string
         default: ''
       release_notes:
         description: body of that release
         type: string
         default: ''
-  # called by watch.yml for every new ROM kernel / BakaSU commit
+  # called by watch.yml whenever YAAP kernel, BakaSU, or SUSFS updates
   workflow_call:
     inputs:
       kernel_ref:
-        description: yaap/kernel_oneplus_sm8650 commit (hash from uname -r)
+        description: yaap/kernel_oneplus_sm8650 commit or branch
         type: string
-        default: 6b7cc6b40d92bac4cd2e399be260497e02fff26b
+        default: seventeen
+      kernel_branch:
+        description: branch for sm8650-modules and sm8650-devicetrees
+        type: string
+        default: seventeen
       kernel_scmversion:
-        description: override .scmversion (e.g. -@9931f365) when ROM kernel commit is unpushed
+        description: override .scmversion (e.g. -@9931f365) to match shipped ROM modules vermagic
         type: string
         default: ''
       expected_btf_abi:
         description: space-separated struct=size:hash list from ROM Image BTF to verify ABI match
         type: string
         default: ''
+      boot_os_version:
+        description: Android boot header os_version uint32 (hex, e.g. 0x220001ab from ROM boot.img)
+        type: string
+        default: '0x220001ab'
+      kernel_timestamp:
+        description: KBUILD_BUILD_TIMESTAMP override (optional, e.g. from ROM /proc/version)
+        type: string
+        default: ''
       ksu_repo:
-        description: KernelSU fork (KernelSU-Next/KernelSU-Next reproduces the ROM dev's module)
+        description: KernelSU fork repository (owner/name)
         type: string
         default: Baka-SU/BakaSU
       ksu_ref:
-        description: branch/tag/sha in ksu_repo; version code = 30700 + git rev-list --count, must match the manager
+        description: branch/tag/sha in ksu_repo
         type: string
         default: main
-      ksu_config:
-        description: extra Kconfig lines for the fork (empty for KernelSU-Next)
+      susfs_repo:
+        description: SUSFS4KSU git URL
         type: string
-        default: CONFIG_KSU_MULTI_MANAGER_SUPPORT=y CONFIG_KSU_TRACEPOINT_HOOK=y
+        default: https://gitlab.com/simonpunk/susfs4ksu.git
+      susfs_branch:
+        description: SUSFS4KSU branch (e.g. gki-android14-6.1)
+        type: string
+        default: gki-android14-6.1
+      susfs_ref:
+        description: optional exact SUSFS4KSU commit SHA (defaults to tip of susfs_branch)
+        type: string
+        default: ''
       clang_commit:
         description: platform/prebuilts/clang/host/linux-x86 commit holding the ROM's clang-r596125 build
         type: string
         default: 9b144befdfd93b90e02c663504fb9f4b95f9faf8
       release_tag:
-        description: if set, publish kernelsu.ko as a GitHub release with this tag
+        description: if set, publish boot.img and AnyKernel3 zip as a GitHub release with this tag
         type: string
         default: ''
       release_notes:
@@ -91,6 +135,8 @@ jobs:
       ARCH: arm64
       LLVM: 1
       LLVM_IAS: 1
+      KBUILD_BUILD_USER: build-user
+      KBUILD_BUILD_HOST: build-host
     steps:
       - name: Free disk (the image leaves ~10 GB on a 72 GB root)
         run: |
@@ -111,7 +157,7 @@ jobs:
         if: steps.clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p clang
-          curl -fsSL --retry 3 https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${{ inputs.clang_commit }}/clang-r596125.tar.gz | tar xz -C clang
+          curl -fsSL --retry 3 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${{ inputs.clang_commit }}/clang-r596125.tar.gz" | tar xz -C clang
 
       - name: Save clang cache (the post-step never runs when the job dies)
         if: steps.clang.outputs.cache-hit != 'true'
@@ -124,21 +170,21 @@ jobs:
         run: |
           set -euxo pipefail
           free -h; df -h / /mnt
-          # dwarves (pahole) for DEBUG_INFO_BTF / BTF_MODULES
+          # dwarves (pahole) for DEBUG_INFO_BTF / BTF_MODULES; zip/lz4 for AnyKernel3
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev dwarves
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zip unzip lz4
 
       - name: Deps (swap, sized from what is actually free)
         run: |
           set -euxo pipefail
-          # /mnt is the same device as / here, so one budget for swap + kernel tree + out dir.
-          # The runner has 8 GB RAM; the ThinLTO vmlinux link needs the overflow.
+          # /mnt is the same device as / here, so one budget for swap + kernel trees + out dir.
+          # The runner has 8-16 GB RAM; the ThinLTO vmlinux link needs the overflow.
           avail=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
-          size=$(( avail - 28 ))   # ~25 G for the tree + out dir, leave 28 G
+          size=$(( avail - 30 ))
           [ "$size" -gt 12 ] && size=12
           echo "avail=${avail}G swap=${size}G"
           if [ "$size" -lt 4 ]; then echo "::warning::only ${avail}G free, skipping swap"; exit 0; fi
-          # /swapfile already exists in the image (3 G, in use) -> 'Text file busy'
           sudo swapoff /swapfile.extra 2>/dev/null || true
           sudo rm -f /swapfile.extra
           sudo fallocate -l ${size}G /swapfile.extra
@@ -154,54 +200,215 @@ jobs:
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
           clang/bin/clang --version | head -1
 
-      - name: Sources
+      - name: Sources (YAAP kernel + modules + devicetrees, BakaSU, SUSFS, AnyKernel3)
         env:
+          KERNEL_REF: ${{ inputs.kernel_ref }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
           KERNEL_SCMVERSION: ${{ inputs.kernel_scmversion }}
+          KSU_REPO: ${{ inputs.ksu_repo }}
+          KSU_REF: ${{ inputs.ksu_ref }}
+          SUSFS_REPO: ${{ inputs.susfs_repo }}
+          SUSFS_BRANCH: ${{ inputs.susfs_branch }}
+          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
-          # a full kernel build needs ~25 GB; / on the runner is too small, /mnt has room
-          sudo mkdir -p /mnt/k && sudo chown $USER /mnt/k && ln -s /mnt/k k
-          git -C k init -q && git -C k remote add o https://github.com/yaap/kernel_oneplus_sm8650
-          git -C k fetch -q --depth 1 o ${{ inputs.kernel_ref }} && git -C k checkout -q FETCH_HEAD
-          if [ -n "$KERNEL_SCMVERSION" ]; then
-            printf '%s\n' "$KERNEL_SCMVERSION" > k/.scmversion
-          fi
-          # full history: KSU derives its version code from the commit count (30700 + rev-list --count),
-          # so the ref must be fetched with all its ancestors -- no --depth, and it may be a sha
-          git clone -q --filter=blob:none https://github.com/${{ inputs.ksu_repo }} ksu
-          git -C ksu fetch -q --tags origin ${{ inputs.ksu_ref }}
-          git -C ksu checkout -q FETCH_HEAD
-          echo "ksu: $(git -C ksu rev-parse --short HEAD) commits=$(git -C ksu rev-list --count HEAD) => version code $((30700 + $(git -C ksu rev-list --count HEAD)))"
-          echo "KSU_VERSION=$((30700 + $(git -C ksu rev-list --count HEAD)))" >> "$GITHUB_ENV"
+          set -euxo pipefail
+          sudo mkdir -p /mnt/src && sudo chown "$USER" /mnt/src
+          ln -sfn /mnt/src src
 
-      - name: Config (gki_defconfig + device tree fragments)
-        working-directory: k
-        run: |
-          # oplus drivers are symlinks into repos outside this tree; stub them, the module doesn't use them
-          find . -xtype l -not -path './.git/*' | while read l; do rm "$l"; mkdir -p "$l"; touch "$l/Kconfig" "$l/Makefile"; done
-          ln -sfn $GITHUB_WORKSPACE/ksu/kernel drivers/kernelsu
-          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
-          sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          mkdir out
-          # further Kconfig files the stubbed oplus dirs would have provided; any Kconfig run trips on them
-          for i in $(seq 100); do
-            f=$( (make O=out gki_defconfig 2>&1 || true) | sed -n 's/.*can.t open file "\(.*\)"/\1/p' | head -1)
-            [ -z "$f" ] && break; echo "stub $f"; mkdir -p "$(dirname "$f")"; touch "$f"
+          # Place the 3 YAAP repos side-by-side as sm8650, sm8650-modules, sm8650-devicetrees
+          # so relative Oplus symlinks (../../../../sm8650-modules/...) resolve natively.
+          mkdir -p src/sm8650
+          git -C src/sm8650 init -q
+          git -C src/sm8650 remote add origin https://github.com/yaap/kernel_oneplus_sm8650
+          git -C src/sm8650 fetch -q --depth 1 origin "$KERNEL_REF"
+          git -C src/sm8650 checkout -q FETCH_HEAD
+
+          git clone -q --depth 1 -b "$KERNEL_BRANCH" https://github.com/yaap/kernel_oneplus_sm8650-modules src/sm8650-modules &
+          p1=$!
+          git clone -q --depth 1 -b "$KERNEL_BRANCH" https://github.com/yaap/kernel_oneplus_sm8650-devicetrees src/sm8650-devicetrees &
+          p2=$!
+
+          # Full history for BakaSU: version code = 30700 + git rev-list --count HEAD
+          git clone -q --filter=blob:none "https://github.com/$KSU_REPO" ksu &
+          p3=$!
+
+          git clone -q --depth 1 -b "$SUSFS_BRANCH" "$SUSFS_REPO" susfs &
+          p4=$!
+
+          # AnyKernel3 master + 64-bit arm64-tools (required on 64-bit-only SM8650 / OnePlus 12)
+          git clone -q --depth 1 -b master https://github.com/osm0sis/AnyKernel3 AnyKernel3 &
+          p5=$!
+          git clone -q --depth 1 -b arm64-tools https://github.com/osm0sis/AnyKernel3 AnyKernel3-arm64 &
+          p6=$!
+
+          wait $p1 $p2 $p3 $p4 $p5 $p6
+
+          git -C ksu fetch -q --tags origin "$KSU_REF"
+          git -C ksu checkout -q FETCH_HEAD
+          KSU_COUNT=$(git -C ksu rev-list --count HEAD)
+          KSU_VERSION=$((30700 + KSU_COUNT))
+          KSU_SHA=$(git -C ksu rev-parse --short HEAD)
+          echo "ksu: $KSU_SHA commits=$KSU_COUNT => version code $KSU_VERSION"
+
+          if [ -n "$SUSFS_REF" ]; then
+            git -C susfs fetch -q --depth 1 origin "$SUSFS_REF"
+            git -C susfs checkout -q FETCH_HEAD
+          fi
+          SUSFS_SHA=$(git -C susfs rev-parse --short HEAD)
+          SUSFS_VER=$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' susfs/kernel_patches/include/linux/susfs.h)
+          echo "susfs: $SUSFS_VER ($SUSFS_SHA)"
+
+          if [ -n "$KERNEL_SCMVERSION" ]; then
+            printf '%s\n' "$KERNEL_SCMVERSION" > src/sm8650/.scmversion
+          fi
+
+          # Overlay arm64-tools binaries onto AnyKernel3/tools/
+          for f in busybox fec httools_static lptools_static magiskboot magiskpolicy snapshotupdater_static; do
+            if [ -f "AnyKernel3-arm64/$f" ]; then
+              cp -f "AnyKernel3-arm64/$f" "AnyKernel3/tools/$f"
+              chmod 0755 "AnyKernel3/tools/$f"
+            fi
           done
+          rm -rf AnyKernel3-arm64
+
+          {
+            echo "KSU_VERSION=$KSU_VERSION"
+            echo "KSU_SHA=$KSU_SHA"
+            echo "SUSFS_VERSION=$SUSFS_VER"
+            echo "SUSFS_SHA=$SUSFS_SHA"
+          } >> "$GITHUB_ENV"
+
+      - name: Patch SUSFS & integrate BakaSU
+        working-directory: src/sm8650
+        run: |
+          set -euxo pipefail
+          # Copy SUSFS kernel sources & headers
+          cp "$GITHUB_WORKSPACE/susfs/kernel_patches/fs/susfs.c" fs/
+          cp "$GITHUB_WORKSPACE/susfs/kernel_patches/include/linux/susfs.h" include/linux/
+          cp "$GITHUB_WORKSPACE/susfs/kernel_patches/include/linux/susfs_def.h" include/linux/
+
+          PATCH_FILE=$(ls "$GITHUB_WORKSPACE"/susfs/kernel_patches/50_add_susfs_in_*.patch | head -1)
+          echo "Applying $PATCH_FILE"
+          patch -p1 -i "$PATCH_FILE" || true
+
+          # Check rejects: only allow the known YAAP 6.1.195 stack-allocated bprm hunk in fs/exec.c
+          REJS=$(find . -name '*.rej' | sort)
+          if [ -n "$REJS" ]; then
+            echo "Reject files found:"
+            echo "$REJS"
+            if [ "$REJS" != "./fs/exec.c.rej" ]; then
+              echo "::error::Unexpected SUSFS patch rejects: $REJS"
+              for r in $REJS; do echo "=== $r ==="; cat "$r"; done
+              exit 1
+            fi
+            python3 - <<'PY'
+          path = "fs/exec.c"
+          src = open(path).read()
+          target = "\tretval = bprm_execve(&bprm, fd, filename, flags);\nout_free:\n\tfree_bprm(&bprm);"
+          replacement = """\tretval = bprm_execve(&bprm, fd, filename, flags);
+          #ifdef CONFIG_KSU_SUSFS
+          \tif (unlikely(is_su_session)) {
+          \t\t(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);
+          \t}
+
+          #ifndef KSU_NO_PREINIT
+          \tif (unlikely(is_ksu_preinit_session)) {
+          \t\tif (ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval, &preinit_fd)) {
+          \t\t\tfree_bprm(&bprm);
+          \t\t\tis_ksu_preinit_session = false;
+          \t\t\tgoto orig_flow;
+          \t\t}
+          \t\tgoto out_free;
+          \t}
+          #endif // #ifndef KSU_NO_PREINIT
+          #endif // #ifdef CONFIG_KSU_SUSFS
+          out_free:
+          \tfree_bprm(&bprm);"""
+          assert target in src, "Expected stack-bprm bprm_execve pattern not found in fs/exec.c"
+          open(path, "w").write(src.replace(target, replacement, 1))
+          print("Adapted fs/exec.c post-execveat SUSFS hook for stack-allocated &bprm")
+          PY
+          fi
+          find . \( -name '*.orig' -o -name '*.rej' \) -delete
+
+          # Per SUSFS README: remove protected exports lists so stock signed/unsigned modules load cleanly
+          rm -f android/abi_gki_protected_exports_aarch64 android/abi_gki_protected_exports_x86_64
+
+          # Integrate BakaSU
+          ln -sfn "$GITHUB_WORKSPACE/ksu/kernel" drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          # Safety check for any remaining broken symlinks
+          BROKEN=$(find . -xtype l -not -path './.git/*' || true)
+          if [ -n "$BROKEN" ]; then
+            echo "::warning::Stubbing unexpected broken symlinks: $BROKEN"
+            printf '%s\n' "$BROKEN" | while read -r l; do
+              [ -n "$l" ] || continue
+              rm "$l"; mkdir -p "$l"; touch "$l/Kconfig" "$l/Makefile"
+            done
+          fi
+
+      - name: Config (YAAP waffle fragments + BakaSU + SUSFS)
+        working-directory: src/sm8650
+        run: |
+          set -euxo pipefail
+          mkdir -p out
           make O=out gki_defconfig
           c=arch/arm64/configs
           scripts/kconfig/merge_config.sh -m -O out out/.config \
-            $c/vendor/pineapple_GKI.config $c/vendor/oplus/pineapple_GKI.config $c/vendor/oplus/waffle.config
-          { echo CONFIG_KSU=m; for x in ${{ inputs.ksu_config }}; do echo $x; done; } >> out/.config
+            "$c/vendor/pineapple_GKI.config" \
+            "$c/vendor/oplus/pineapple_GKI.config" \
+            "$c/vendor/oplus/waffle.config"
+          cat <<'CFG' >> out/.config
+          CONFIG_KSU=y
+          CONFIG_KSU_MULTI_MANAGER_SUPPORT=y
+          # CONFIG_KSU_TRACEPOINT_HOOK is not set
+          # CONFIG_KSU_MANUAL_HOOK is not set
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CFG
           make O=out olddefconfig
-          grep -E '^CONFIG_(KSU|USER_NS|LTO_CLANG_THIN|AUTOFDO_CLANG)' out/.config
+          grep -E '^CONFIG_(KSU|USER_NS|LTO_CLANG_THIN|AUTOFDO_CLANG|MODVERSIONS|ANDROID_KABI)' out/.config
 
-      - name: Kernel (vmlinux, ThinLTO)
-        working-directory: k
+      - name: Build Image (ThinLTO + AutoFDO + BTF) & verify ABI
+        working-directory: src/sm8650
         env:
           EXPECTED_BTF_ABI: ${{ inputs.expected_btf_abi }}
+          KERNEL_SCMVERSION: ${{ inputs.kernel_scmversion }}
+          KERNEL_TIMESTAMP: ${{ inputs.kernel_timestamp }}
         run: |
-          make O=out -j$(nproc) vmlinux
-          strings out/vmlinux | grep -m1 '^Linux version'
+          set -euxo pipefail
+          if [ -n "$KERNEL_TIMESTAMP" ]; then
+            export KBUILD_BUILD_TIMESTAMP="$KERNEL_TIMESTAMP"
+          fi
+          make O=out -j$(nproc) Image
+
+          strings out/arch/arm64/boot/Image | grep -m1 '^Linux version' > "$GITHUB_WORKSPACE/built-kver.txt" || true
+          cat "$GITHUB_WORKSPACE/built-kver.txt"
+          KREL=$(cat out/include/config/kernel.release)
+          echo "KERNEL_RELEASE=$KREL" >> "$GITHUB_ENV"
+
+          if [ -n "$KERNEL_SCMVERSION" ] && [[ "$KREL" != *"$KERNEL_SCMVERSION"* ]]; then
+            echo "::error::kernel.release ($KREL) does not contain $KERNEL_SCMVERSION"
+            exit 1
+          fi
+
+          # Verify KSU + SUSFS config flags survived olddefconfig
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y$' out/.config
+
+          # Verify BTF struct layout matches shipped ROM kernel (ensures vendor_boot/dlkm module compatibility)
           if [ -n "$EXPECTED_BTF_ABI" ]; then
             python3 - out/vmlinux "$EXPECTED_BTF_ABI" <<'EOF'
           import hashlib, struct, sys
@@ -231,7 +438,8 @@ jobs:
           def gs(o):
               b = hl + so + o
               return btf[b:btf.index(b'\x00', b)].decode('latin1')
-          targets = {'cred', 'file', 'inode', 'mm_struct', 'module', 'policydb', 'selinux_state', 'task_struct'}
+          expected_map = dict(item.split('=', 1) for item in expected.split())
+          targets = set(expected_map.keys())
           found = {}
           p, end = hl + to, hl + to + tl
           while p < end:
@@ -248,37 +456,98 @@ jobs:
                       if mn:
                           ms.append(f'{mn}@{(mo & 0xffffff) if kf else mo}')
                   if k == 4 and nm in targets and st > 0:
-                      found[nm] = f'{nm}={st}:{hashlib.sha256(",".join(ms).encode()).hexdigest()[:12]}'
+                      found[nm] = f'{st}:{hashlib.sha256(",".join(ms).encode()).hexdigest()[:12]}'
               elif k in (6, 13): p += 8 * vl
               elif k in (15, 19): p += 12 * vl
-          actual = ' '.join(found[k] for k in sorted(found))
-          print('expected BTF ABI:', expected)
+          actual = ' '.join(f'{k}={found.get(k, "MISSING")}' for k in sorted(targets))
+          expect_norm = ' '.join(f'{k}={expected_map[k]}' for k in sorted(targets))
+          print('expected BTF ABI:', expect_norm)
           print('actual   BTF ABI:', actual)
-          if actual != expected:
-              sys.exit('::error::vmlinux BTF ABI differs from shipped ROM kernel; refusing to release incompatible module')
+          if actual != expect_norm:
+              sys.exit('::error::vmlinux BTF ABI differs from shipped ROM kernel; refusing to release incompatible kernel')
           EOF
           fi
 
-      - name: kernelsu.ko
-        working-directory: k
+      - name: Package boot.img & AnyKernel3 ZIP
         env:
-          KERNEL_SCMVERSION: ${{ inputs.kernel_scmversion }}
+          BOOT_OS_VERSION: ${{ inputs.boot_os_version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          make O=out -j$(nproc) modules_prepare
-          cp out/vmlinux.symvers out/Module.symvers
-          make O=out -j$(nproc) drivers/kernelsu/kernelsu.ko
-          llvm-strip -d -o $GITHUB_WORKSPACE/kernelsu.ko out/drivers/kernelsu/kernelsu.ko
-          strings $GITHUB_WORKSPACE/kernelsu.ko | grep -E '^vermagic=|^intree=|@ReSukiSU|welcome to KernelSU'
-          strings $GITHUB_WORKSPACE/kernelsu.ko | grep -m1 '^vermagic=' > $GITHUB_WORKSPACE/vermagic.txt
-          if [ -n "$KERNEL_SCMVERSION" ] && ! grep -Fq -- "$KERNEL_SCMVERSION" "$GITHUB_WORKSPACE/vermagic.txt"; then
-            echo "::error::vermagic $(cat "$GITHUB_WORKSPACE/vermagic.txt") does not contain $KERNEL_SCMVERSION"
-            exit 1
-          fi
+          set -euxo pipefail
+          mkdir -p dist
+          IMAGE="src/sm8650/out/arch/arm64/boot/Image"
+          TAG_SUFFIX="${RELEASE_TAG:-waffle-bakasu-${KSU_SHA}-susfs-${SUSFS_SHA}}"
+          BOOT_IMG="dist/boot-${TAG_SUFFIX}.img"
+          AK3_ZIP="dist/AK3-${TAG_SUFFIX}.zip"
+
+          # 1. Build Android Boot Image Header v4 (matches YAAP waffle boot partition: raw Image, no ramdisk)
+          python3 - "$IMAGE" "$BOOT_IMG" "$BOOT_OS_VERSION" <<'PY'
+          import struct, sys
+          image = open(sys.argv[1], 'rb').read()
+          out_path = sys.argv[2]
+          os_ver = int(sys.argv[3], 0)
+          hdr = bytearray(4096)
+          hdr[0:8] = b'ANDROID!'
+          # boot_img_hdr_v4: kernel_size(8), ramdisk_size(12), os_version(16), header_size(20), header_version(40), signature_size(1580)
+          struct.pack_into('<IIII', hdr, 8, len(image), 0, os_ver, 1584)
+          struct.pack_into('<I', hdr, 40, 4)
+          struct.pack_into('<I', hdr, 1580, 0)
+          pad = (4096 - (len(image) % 4096)) % 4096
+          with open(out_path, 'wb') as f:
+              f.write(hdr)
+              f.write(image)
+              if pad:
+                  f.write(b'\x00' * pad)
+          print(f'Packed {out_path}: {4096 + len(image) + pad} bytes (os_version=0x{os_ver:08x})')
+          PY
+
+          # 2. Build AnyKernel3 flashable ZIP with 64-bit arm64-tools
+          cp "$IMAGE" AnyKernel3/Image
+          cat <<AKSH > AnyKernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=YAAP waffle ${KERNEL_RELEASE} (BakaSU ${KSU_VERSION} + SUSFS ${SUSFS_VERSION})
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=waffle
+          device.name2=OP5929L1
+          device.name3=PJD110
+          device.name4=CPH2573
+          supported.versions=14-17
+          supported.patchlevels=
+          '; }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AKSH
+          chmod 0755 AnyKernel3/anykernel.sh
+          (cd AnyKernel3 && zip -r9q "$GITHUB_WORKSPACE/$AK3_ZIP" . -x '.git*' '.github*' 'README.md' 'LICENSE')
+
+          ls -lh dist/
+          (cd dist && sha256sum "$(basename "$BOOT_IMG")" "$(basename "$AK3_ZIP")") > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+          echo "BOOT_IMG=$BOOT_IMG" >> "$GITHUB_ENV"
+          echo "AK3_ZIP=$AK3_ZIP" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: kernelsu-${{ inputs.ksu_ref }}-${{ github.run_id }}
-          path: kernelsu.ko
+          name: waffle-bakasu-${{ env.KSU_SHA }}-susfs-${{ env.SUSFS_SHA }}-${{ github.run_id }}
+          path: |
+            ${{ env.BOOT_IMG }}
+            ${{ env.AK3_ZIP }}
+            dist/SHA256SUMS.txt
 
       - name: Release
         if: inputs.release_tag != ''
@@ -288,6 +557,14 @@ jobs:
           NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
-          printf '%s\n\nKernelSU version code: %s\n%s\n' "$NOTES" "$KSU_VERSION" "$(cat vermagic.txt)" > notes.md
-          gh release create "$TAG" kernelsu.ko --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$TAG (KSU $KSU_VERSION)" --notes-file notes.md
+          {
+            printf '%s\n\n' "$NOTES"
+            printf 'Built kernel: `%s`\n' "$(cat built-kver.txt)"
+            printf 'KernelSU (BakaSU): `v1.0.0-%s` (version code `%s`, built-in `CONFIG_KSU=y`)\n' "$KSU_SHA" "$KSU_VERSION"
+            printf 'SUSFS: `%s` (`%s`, `CONFIG_KSU_SUSFS=y`, kallsyms hidden)\n\n' "$SUSFS_VERSION" "$SUSFS_SHA"
+            printf '### SHA-256\n```\n%s\n```\n' "$(cat dist/SHA256SUMS.txt)"
+          } > notes.md
+          gh release create "$TAG" "$BOOT_IMG" "$AK3_ZIP" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG (BakaSU $KSU_VERSION + SUSFS $SUSFS_VERSION)" \
+            --notes-file notes.md
